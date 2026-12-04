@@ -12,6 +12,14 @@ import {
   releaseStateLock,
   tryAcquireStateLock
 } from '@timesheet/integration-sdk';
+import {
+  CalendarRoute,
+  buildCalendarRoutes,
+  nextCategories,
+  parseTarget,
+  routeEvent,
+  sameCategories
+} from './calendarTargets';
 import { GraphRequestError, OutlookCalendarClient, TIMESHEET_ID_PROPERTY } from './outlookCalendarClient';
 import { formatInZone, isSupportedTimeZone, parseGraphDateTime, toGraphDateTime } from './time';
 import {
@@ -64,6 +72,8 @@ export interface OutlookCalendarSyncResult {
 }
 
 export interface SyncBatchCaches {
+  /** Every project link, in list order. */
+  projectMappings?: MappingRecord[];
   projectMappingByLocalId?: Map<string, MappingRecord>;
   taskMappingByLocalId?: Map<string, MappingRecord>;
   taskMappingByExternalId?: Map<string, MappingRecord>;
@@ -88,6 +98,7 @@ interface StoredSubscription {
 interface InboundContext {
   client: OutlookCalendarClient;
   caches: SyncBatchCaches;
+  routes: CalendarRoute[];
   timeZone?: string;
 }
 
@@ -146,18 +157,24 @@ export async function syncTaskToOutlook(
     return skipped('missing-project');
   }
 
-  const projectMapping = caches?.projectMappingByLocalId
-    ? caches.projectMappingByLocalId.get(projectId) ?? null
-    : await context.mappings.get({ system: SYSTEM, entity: PROJECT_ENTITY, localId: projectId });
-  const calendarId = projectMapping?.externalId;
-  if (!calendarId) {
+  // The whole list: a category change needs every link of the calendar.
+  const projectMappings = caches?.projectMappings
+    ?? await context.mappings.list({ system: SYSTEM, entity: PROJECT_ENTITY });
+  const projectMapping = projectMappings.find(mapping => mapping.localId === projectId && mapping.externalId) ?? null;
+  if (!projectMapping?.externalId) {
     return { ...skipped('missing-project-mapping'), details: { reason: 'missing-project-mapping', projectId } };
   }
+  const target = parseTarget(projectMapping.externalId);
+  const calendarId = target.calendarId;
 
   const client = createClient(context);
   const taskMapping = caches?.taskMappingByLocalId
     ? caches.taskMappingByLocalId.get(task.id) ?? null
     : await context.mappings.get({ system: SYSTEM, entity: TASK_ENTITY, localId: task.id });
+  // Where the mapped event lives and which link it was synced through. Older
+  // mappings carry no target: they were linked to the whole calendar.
+  const eventCalendarId = readMetadataString(taskMapping?.metadata ?? {}, 'calendarId') || calendarId;
+  const syncedTarget = readMetadataString(taskMapping?.metadata ?? {}, 'target') || eventCalendarId;
 
   if (task.running) {
     return skipped('task-running');
@@ -170,11 +187,11 @@ export async function syncTaskToOutlook(
       } catch (err) {
         // Outlook refuses to delete events of a read-only calendar. Retrying
         // cannot succeed, so the task goes and the event stays in the calendar.
-        if (!(err instanceof GraphRequestError && err.status === 403) || await client.canEditCalendar(calendarId)) {
+        if (!(err instanceof GraphRequestError && err.status === 403) || await client.canEditCalendar(eventCalendarId)) {
           throw err;
         }
         context.logger.info('Outlook calendar is read-only, dropping the mapping of the deleted task', {
-          calendarId,
+          calendarId: eventCalendarId,
           eventId: taskMapping.externalId
         });
       }
@@ -200,9 +217,25 @@ export async function syncTaskToOutlook(
 
   let event: OutlookEvent;
   let eventWasCreated = false;
+  let eventTarget = projectMapping.externalId;
+  let eventCalendar = calendarId;
   if (taskMapping?.externalId) {
     if (isAlreadySyncedLocalChange(taskMapping.metadata, getLastUpdateMillis(task))) {
       return { ...skipped('already-synced-task-change'), details: { reason: 'already-synced-task-change', taskId: task.id } };
+    }
+    // The task moved to a project with another link in the same calendar: the
+    // categories follow, so the next inbound pass routes the event to it too.
+    // An event cannot move to another calendar; it keeps its link there.
+    eventCalendar = eventCalendarId;
+    eventTarget = syncedTarget;
+    if (eventCalendarId === calendarId && syncedTarget !== projectMapping.externalId) {
+      const route = buildCalendarRoutes(projectMappings).find(candidate => candidate.calendarId === calendarId);
+      const current = await client.getEventCategories(taskMapping.externalId);
+      const categories = nextCategories(current, route, target);
+      if (!sameCategories(current, categories)) {
+        payload.categories = categories;
+      }
+      eventTarget = projectMapping.externalId;
     }
     context.logger.info('Updating event', { taskId: task.id, eventId: taskMapping.externalId });
     event = await client.updateEvent(taskMapping.externalId, payload);
@@ -214,6 +247,9 @@ export async function syncTaskToOutlook(
       context.logger.info('Found existing event by timesheetId', { taskId: task.id, eventId: existing.id });
       event = existing;
     } else {
+      if (target.category) {
+        payload.categories = [target.category];
+      }
       context.logger.info('Creating event', { taskId: task.id, calendarId });
       event = await client.createEvent(calendarId, payload);
       eventWasCreated = true;
@@ -229,10 +265,11 @@ export async function syncTaskToOutlook(
     externalId: event.id,
     externalLabel: label(event.subject ?? task.description ?? task.id),
     metadata: buildTaskMappingMetadata(
-      calendarId,
+      eventCalendar,
       event,
       getLastUpdateMillis(task),
-      storedOrigin ?? (eventWasCreated ? ORIGIN_TIMESHEET : undefined)
+      storedOrigin ?? (eventWasCreated ? ORIGIN_TIMESHEET : undefined),
+      eventTarget
     ),
     syncStatus: 'SYNCED'
   };
@@ -338,7 +375,7 @@ export async function runInboundSync(
     return skipped('sync-direction-mismatch');
   }
 
-  let inbound: (InboundContext & { calendars: MappingRecord[] }) | undefined;
+  let inbound: InboundContext | undefined;
   let syncedCount = 0;
   let rounds = 0;
   let forceFullResync = !!options.forceFullResync;
@@ -355,11 +392,11 @@ export async function runInboundSync(
     try {
       await context.state.delete(SYNC_PENDING_KEY);
       inbound ??= await loadInboundContext(context, options.projectMappings);
-      if (inbound.calendars.length === 0) {
+      if (inbound.routes.length === 0) {
         return skipped('missing-project-mappings');
       }
-      for (const mapping of inbound.calendars) {
-        syncedCount += await syncCalendar(context, inbound, mapping, forceFullResync);
+      for (const route of inbound.routes) {
+        syncedCount += await syncCalendar(context, inbound, route, forceFullResync);
       }
     } finally {
       await releaseStateLock(context.state, SYNC_LOCK_KEY);
@@ -374,14 +411,14 @@ export async function runInboundSync(
     system: SYSTEM,
     status: 'completed',
     syncedCount,
-    details: { calendarCount: inbound?.calendars.length ?? 0, rounds }
+    details: { calendarCount: inbound?.routes.length ?? 0, rounds }
   };
 }
 
 async function loadInboundContext(
   context: Context,
   preloadedProjectMappings?: MappingRecord[]
-): Promise<InboundContext & { calendars: MappingRecord[] }> {
+): Promise<InboundContext> {
   const [projectMappings, taskMappings] = await Promise.all([
     preloadedProjectMappings ?? context.mappings.list({ system: SYSTEM, entity: PROJECT_ENTITY }),
     context.mappings.list({ system: SYSTEM, entity: TASK_ENTITY })
@@ -390,47 +427,47 @@ async function loadInboundContext(
   // saves a lookup round-trip per event.
   const caches = buildMappingCaches(projectMappings, taskMappings);
   caches.taskMappingsComplete = true;
-  const calendars = uniqueCalendars(projectMappings);
+  // One feed per calendar, however many of its categories are linked.
+  const routes = buildCalendarRoutes(projectMappings);
   return {
     client: createClient(context),
     caches,
-    calendars,
-    timeZone: calendars.length > 0 ? await userTimeZone(context) : undefined
+    routes,
+    timeZone: routes.length > 0 ? await userTimeZone(context) : undefined
   };
 }
 
 async function syncCalendar(
   context: Context,
   inbound: InboundContext,
-  projectMapping: MappingRecord,
+  route: CalendarRoute,
   forceFullResync: boolean
 ): Promise<number> {
-  const calendarId = projectMapping.externalId;
-  const stateKey = deltaStateKey(calendarId);
+  const stateKey = deltaStateKey(route.calendarId);
   const stored = forceFullResync ? null : await context.state.get<DeltaState>(stateKey);
   const resume = stored?.deltaLink && !isWindowExpired(stored) ? stored : undefined;
 
   try {
-    return await readChanges(context, inbound, projectMapping, stateKey, resume);
+    return await readChanges(context, inbound, route, stateKey, resume);
   } catch (err) {
     if (err !== FEED_EXPIRED) {
       throw err;
     }
     // Graph dropped the feed state: start over. Mapped, unchanged events cost no calls.
-    context.logger.warn('Outlook change feed expired, starting a new one', { calendarId });
+    context.logger.warn('Outlook change feed expired, starting a new one', { calendarId: route.calendarId });
     await context.state.delete(stateKey);
-    return await readChanges(context, inbound, projectMapping, stateKey, undefined);
+    return await readChanges(context, inbound, route, stateKey, undefined);
   }
 }
 
 async function readChanges(
   context: Context,
   inbound: InboundContext,
-  projectMapping: MappingRecord,
+  route: CalendarRoute,
   stateKey: string,
   resume: DeltaState | undefined
 ): Promise<number> {
-  const calendarId = projectMapping.externalId;
+  const calendarId = route.calendarId;
   const now = Date.now();
   const window = resume
     ? { start: resume.windowStart, end: resume.windowEnd }
@@ -450,7 +487,7 @@ async function readChanges(
       throw err;
     }
     for (const event of page.value ?? []) {
-      if (await syncSingleEvent(context, inbound, projectMapping, event)) {
+      if (await syncSingleEvent(context, inbound, route, event)) {
         syncedCount += 1;
       }
     }
@@ -468,7 +505,7 @@ async function readChanges(
 async function syncSingleEvent(
   context: Context,
   inbound: InboundContext,
-  projectMapping: MappingRecord,
+  route: CalendarRoute,
   event: OutlookEvent
 ): Promise<boolean> {
   if (!event?.id || event.type === 'seriesMaster') {
@@ -500,8 +537,10 @@ async function syncSingleEvent(
     return false;
   }
 
+  // The project the event's categories point at; none keeps it out of Timesheet.
+  const target = routeEvent(route, event);
   if (!taskMapping?.localId) {
-    return await importEvent(context, inbound, projectMapping, event);
+    return target ? await importEvent(context, inbound, route.calendarId, target, event) : false;
   }
 
   const range = toTaskDateRange(event, inbound.timeZone);
@@ -521,9 +560,17 @@ async function syncSingleEvent(
     return false;
   }
 
+  // The task follows the event only when the event's link changed, such as a
+  // new category in Outlook. A project picked in Timesheet stays otherwise.
+  // Older mappings carry no target: they were linked to the whole calendar.
+  const syncedTarget = readMetadataString(taskMapping.metadata ?? {}, 'target')
+    || readMetadataString(taskMapping.metadata ?? {}, 'calendarId')
+    || route.calendarId;
+  const moveTo = target && target.externalId !== syncedTarget ? target : undefined;
+
   const storedOrigin = readMappingOrigin(taskMapping);
   const updated = await context.data.updateTask(taskMapping.localId, {
-    projectId: projectMapping.localId,
+    ...(moveTo ? { projectId: moveTo.localId } : {}),
     startDateTime: range.startDateTime,
     endDateTime: range.endDateTime,
     description: getTaskDescriptionFromEvent(event, storedOrigin),
@@ -535,10 +582,11 @@ async function syncSingleEvent(
     externalId: event.id,
     externalLabel: label(event.subject ?? event.id),
     metadata: buildTaskMappingMetadata(
-      projectMapping.externalId,
+      route.calendarId,
       event,
       getLastUpdateMillis(updated as TaskDto | undefined) || Date.now(),
-      storedOrigin
+      storedOrigin,
+      moveTo?.externalId ?? syncedTarget
     ),
     syncStatus: 'SYNCED'
   };
@@ -550,10 +598,10 @@ async function syncSingleEvent(
 async function importEvent(
   context: Context,
   inbound: InboundContext,
+  calendarId: string,
   projectMapping: MappingRecord,
   listed: OutlookEvent
 ): Promise<boolean> {
-  const calendarId = projectMapping.externalId;
   // Feed items never carry the stamp, so read the event once before importing.
   const event = await inbound.client.getEvent(listed.id);
   if (!event?.id || event.isCancelled) {
@@ -624,7 +672,8 @@ async function importEvent(
       calendarId,
       stamped,
       getLastUpdateMillis(created) || Date.now(),
-      ORIGIN_OUTLOOK
+      ORIGIN_OUTLOOK,
+      projectMapping.externalId
     ),
     syncStatus: 'SYNCED'
   };
@@ -810,6 +859,7 @@ function newClientState(): string {
 
 export function buildMappingCaches(projectMappings: MappingRecord[], taskMappings: MappingRecord[] = []): SyncBatchCaches {
   const caches: SyncBatchCaches = {
+    projectMappings,
     projectMappingByLocalId: new Map(),
     taskMappingByLocalId: new Map(),
     taskMappingByExternalId: new Map()
@@ -821,17 +871,6 @@ export function buildMappingCaches(projectMappings: MappingRecord[], taskMapping
     putTaskMappingInCaches(caches, mapping);
   }
   return caches;
-}
-
-function uniqueCalendars(projectMappings: MappingRecord[]): MappingRecord[] {
-  const seen = new Set<string>();
-  return projectMappings.filter(mapping => {
-    if (!mapping.externalId || seen.has(mapping.externalId)) {
-      return false;
-    }
-    seen.add(mapping.externalId);
-    return true;
-  });
 }
 
 async function getTaskMappingByExternalId(
@@ -903,14 +942,20 @@ function eventContentEquals(a: OutlookEvent, b: OutlookEvent): boolean {
     && parseGraphDateTime(a.end) === parseGraphDateTime(b.end);
 }
 
+/**
+ * `calendarId` is where the event lives; `target` is the project link it was
+ * synced through (the calendar, or a category in it).
+ */
 function buildTaskMappingMetadata(
   calendarId: string,
   event: OutlookEvent,
   timesheetUpdatedAt?: number,
-  origin?: string
+  origin?: string,
+  target?: string
 ): Record<string, string> {
   return {
     calendarId,
+    target: target ?? calendarId,
     changeKey: event.changeKey ?? '',
     updated: event.lastModifiedDateTime ?? '',
     timesheetUpdatedAt: timesheetUpdatedAt && Number.isFinite(timesheetUpdatedAt)

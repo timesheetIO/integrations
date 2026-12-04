@@ -1,6 +1,7 @@
 import { IntegrationContext, MappingRecord, TaskDto } from '@timesheet/integration-sdk';
 import { handleSyncBatch } from '../outlook-calendar/src/handlers/handleSyncBatch';
 import { handleWebhook } from '../outlook-calendar/src/handlers/handleWebhook';
+import { listExternalProjects } from '../outlook-calendar/src/handlers/listExternalProjects';
 import { renewSubscriptions } from '../outlook-calendar/src/handlers/renewSubscriptions';
 import { runFullSync } from '../outlook-calendar/src/handlers/runFullSync';
 import { syncTaskToExternal } from '../outlook-calendar/src/handlers/syncTaskToExternal';
@@ -125,13 +126,15 @@ function outlookEvent(overrides: Record<string, unknown> = {}) {
 
 function createContext(options: {
   config?: Record<string, unknown>;
+  projectMappings?: MappingRecord[];
   taskMappings?: MappingRecord[];
   state?: Record<string, unknown>;
   tasks?: Record<string, TaskDto>;
   timezone?: string;
 } = {}) {
   const state = new Map<string, unknown>(Object.entries(options.state ?? {}));
-  const projectMappings: MappingRecord[] = [{ localId: 'project-1', externalId: 'cal-1', syncStatus: 'SYNCED' }];
+  const projectMappings: MappingRecord[] = options.projectMappings
+    ?? [{ localId: 'project-1', externalId: 'cal-1', syncStatus: 'SYNCED' }];
   const taskMappings: MappingRecord[] = [...(options.taskMappings ?? [])];
   const tasks: Record<string, TaskDto> = { ...(options.tasks ?? {}) };
   const listFor = (entity: string) => (entity === 'project' ? projectMappings : taskMappings);
@@ -683,5 +686,209 @@ describe('outlook-calendar subscription renewal', () => {
 
     expect(result.status).toBe('skipped');
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('outlook-calendar category links', () => {
+  const categoryLinks: MappingRecord[] = [
+    { localId: 'project-1', externalId: 'cal-1|Client A', syncStatus: 'SYNCED' },
+    { localId: 'project-2', externalId: 'cal-1|Client B', syncStatus: 'SYNCED' }
+  ];
+  const otherProject = { ...project, id: 'project-2', title: 'Other Client' };
+
+  it('lists each calendar, then its categories when the user can edit it', async () => {
+    const { context } = createContext();
+    mockGraph({
+      'GET /me/calendars': () => ({
+        value: [
+          { id: 'cal-1', name: 'Calendar', canEdit: true },
+          { id: 'cal-2', name: 'Birthdays', canEdit: false }
+        ]
+      }),
+      'GET /me/outlook/masterCategories': () => ({
+        value: [{ displayName: 'Client B' }, { displayName: 'client a' }]
+      })
+    });
+
+    const targets = await listExternalProjects(undefined, context);
+
+    expect(targets.map(target => [target.id, target.name])).toEqual([
+      ['cal-1', 'Calendar'],
+      ['cal-1|client a', 'Calendar › client a'],
+      ['cal-1|Client B', 'Calendar › Client B'],
+      ['cal-2', 'Birthdays']
+    ]);
+  });
+
+  it('lists the categories found on events when the master list is refused', async () => {
+    const { context } = createContext();
+    const calls = mockGraph({
+      'GET /me/calendars': () => ({ value: [{ id: 'cal-1', name: 'Calendar', canEdit: true }] }),
+      'GET /me/outlook/masterCategories': () => reply(403, { error: { code: 'ErrorAccessDenied' } }),
+      'GET /me/calendars/cal-1/calendarView': () => ({
+        value: [{ categories: ['Client A'] }, { categories: ['client a', 'Urgent'] }, {}]
+      })
+    });
+
+    const targets = await listExternalProjects(undefined, context);
+
+    expect(targets.map(target => target.id)).toEqual(['cal-1', 'cal-1|Client A', 'cal-1|Urgent']);
+    const view = calls.find(call => call.url.pathname.endsWith('/calendarView'))!;
+    expect(view.url.searchParams.get('$select')).toBe('categories');
+  });
+
+  it('creates the event of a category-linked project with that category', async () => {
+    const { context, mappings } = createContext({ projectMappings: categoryLinks, tasks: { 'task-1': task() } });
+    const calls = mockGraph({
+      'GET /me/events': () => ({ value: [] }),
+      'POST /me/calendars/cal-1/events': () => outlookEvent({ id: 'event-9', categories: ['Client A'] })
+    });
+
+    await syncTaskToExternal({ taskId: 'task-1' }, context);
+
+    expect(calls[1].body!.categories).toEqual(['Client A']);
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ calendarId: 'cal-1', target: 'cal-1|Client A' })
+    }));
+  });
+
+  it('swaps the category when the task moves to another linked project, keeping the user\'s own', async () => {
+    const { context, mappings } = createContext({
+      projectMappings: categoryLinks,
+      tasks: { 'task-1': task({ project: otherProject }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', calendarId: 'cal-1', target: 'cal-1|Client A' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    const calls = mockGraph({
+      'GET /me/events/event-1': () => ({ categories: ['Urgent', 'Client A'] }),
+      'PATCH /me/events/event-1': () => outlookEvent({ categories: ['Client B', 'Urgent'] })
+    });
+
+    await syncTaskToExternal({ taskId: 'task-1' }, context);
+
+    expect(calls[0].url.searchParams.get('$select')).toBe('categories');
+    expect(calls[1].body!.categories).toEqual(['Client B', 'Urgent']);
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ target: 'cal-1|Client B' })
+    }));
+  });
+
+  it('leaves the categories alone while the task keeps its link', async () => {
+    const { context } = createContext({
+      projectMappings: categoryLinks,
+      tasks: { 'task-1': task() },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', calendarId: 'cal-1', target: 'cal-1|Client A' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    const calls = mockGraph({ 'PATCH /me/events/event-1': () => outlookEvent() });
+
+    await syncTaskToExternal({ taskId: 'task-1' }, context);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body!.categories).toBeUndefined();
+  });
+
+  it('imports events into the project of their first linked category and skips the rest', async () => {
+    const { context, data } = createContext({ projectMappings: categoryLinks });
+    const calls = mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [
+          outlookEvent({ id: 'event-1', categories: ['Urgent', 'Client B', 'Client A'] }),
+          outlookEvent({ id: 'event-2', categories: ['Private'] }),
+          outlookEvent({ id: 'event-3', categories: [' client a '] })
+        ],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      }),
+      'GET /me/events/event-1': () => outlookEvent({ id: 'event-1' }),
+      'PATCH /me/events/event-1': () => outlookEvent({ id: 'event-1' }),
+      'GET /me/events/event-3': () => outlookEvent({ id: 'event-3' }),
+      'PATCH /me/events/event-3': () => outlookEvent({ id: 'event-3' })
+    });
+
+    const result = await runFullSync(undefined, context);
+
+    expect(result.syncedCount).toBe(2);
+    expect(calls.filter(call => call.url.pathname.endsWith('/calendarView/delta'))).toHaveLength(1);
+    expect(calls.some(call => call.url.pathname.endsWith('/event-2'))).toBe(false);
+    expect(data.createTask.mock.calls.map(([input]) => input.projectId)).toEqual(['project-2', 'project-1']);
+  });
+
+  it('imports events without a linked category into the project linked to the whole calendar', async () => {
+    const { context, data } = createContext({
+      projectMappings: [
+        { localId: 'project-1', externalId: 'cal-1', syncStatus: 'SYNCED' },
+        { localId: 'project-2', externalId: 'cal-1|Client B', syncStatus: 'SYNCED' }
+      ]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent({ categories: ['Private'] })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      }),
+      'GET /me/events/event-1': () => outlookEvent(),
+      'PATCH /me/events/event-1': () => outlookEvent()
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.createTask).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'project-1' }));
+  });
+
+  it('moves the task when the event gets another linked category in Outlook', async () => {
+    const { context, data, mappings } = createContext({
+      projectMappings: categoryLinks,
+      tasks: { 'task-1': task({ lastUpdate: 1_000 }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', updated: '2026-06-30T00:00:00Z', calendarId: 'cal-1', target: 'cal-1|Client A' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent({ categories: ['Client B'] })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      })
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.updateTask).toHaveBeenCalledWith('task-1', expect.objectContaining({ projectId: 'project-2' }));
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ target: 'cal-1|Client B' })
+    }));
+  });
+
+  it('keeps the project picked in Timesheet while the event keeps its link', async () => {
+    const { context, data } = createContext({
+      tasks: { 'task-1': task({ lastUpdate: 1_000 }) },
+      // Synced before category links existed: no target in the metadata.
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', updated: '2026-06-30T00:00:00Z', calendarId: 'cal-1' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent()],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      })
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.updateTask).toHaveBeenCalledTimes(1);
+    expect(data.updateTask.mock.calls[0][1]).not.toHaveProperty('projectId');
   });
 });

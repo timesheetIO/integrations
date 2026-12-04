@@ -1,9 +1,9 @@
 {
   "id": "outlook-calendar-sync",
   "name": "Outlook Calendar Sync",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "description": "Synchronize Timesheet tasks with Outlook Calendar",
-  "longDescription": "Bidirectional synchronization between Timesheet tasks and Microsoft Outlook calendar events, for Microsoft 365 work or school accounts and personal Outlook.com accounts. Each Timesheet project maps to an Outlook calendar. Time entries appear as events titled with the project name, with the task description in the event body; events created in Outlook become time entries, with the event subject as the description. Changes, cancellations and deletions flow both ways: Microsoft Graph change notifications bring Outlook edits in, and a daily pass catches up anything that was missed. Events that ended more than 12 months ago are not imported. In many work or school organizations, a Microsoft 365 administrator has to approve Timesheet once before members can connect. Microsoft and Outlook are trademarks of the Microsoft group of companies.",
+  "longDescription": "Bidirectional synchronization between Timesheet tasks and Microsoft Outlook calendar events, for Microsoft 365 work or school accounts and personal Outlook.com accounts. Each Timesheet project links to an Outlook calendar or to one category in a calendar, so a single calendar can hold several clients: an event comes in under the project of its category, and other events stay out unless the whole calendar is linked. Time entries appear as events titled with the project name, with the task description in the event body; events created in Outlook become time entries, with the event subject as the description. Changes, cancellations and deletions flow both ways: Microsoft Graph change notifications bring Outlook edits in, and a daily pass catches up anything that was missed. Events that ended more than 12 months ago are not imported. In many work or school organizations, a Microsoft 365 administrator has to approve Timesheet once before members can connect. Microsoft and Outlook are trademarks of the Microsoft group of companies.",
   "icon": "outlook-calendar",
   "category": "calendar",
   "tags": [
@@ -28,7 +28,8 @@
         "tokenUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
         "scopes": [
           "offline_access",
-          "Calendars.ReadWrite"
+          "Calendars.ReadWrite",
+          "MailboxSettings.Read"
         ],
         "pkce": true,
         "authorizationParams": {
@@ -65,7 +66,7 @@
       {
         "id": "projects",
         "title": "Calendar Mapping",
-        "description": "Map Timesheet projects to Outlook calendars",
+        "description": "Link each Timesheet project to an Outlook calendar, or to one category in a calendar",
         "localEntity": {
           "type": "project",
           "label": "Timesheet Project",
@@ -73,7 +74,7 @@
         },
         "externalEntity": {
           "type": "calendar",
-          "label": "Outlook Calendar",
+          "label": "Outlook Calendar or Category",
           "fetchAction": "list-external-projects"
         },
         "required": true,

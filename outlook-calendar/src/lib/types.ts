@@ -26,6 +26,8 @@ export interface OutlookEvent {
   type?: 'singleInstance' | 'occurrence' | 'exception' | 'seriesMaster';
   lastModifiedDateTime?: string;
   changeKey?: string;
+  /** Category display names, in the order Outlook keeps them. */
+  categories?: string[];
   singleValueExtendedProperties?: OutlookExtendedProperty[];
   /** Present on delta items that were deleted or left the window. */
   '@removed'?: { reason?: string };
@@ -42,6 +44,12 @@ export interface OutlookCalendar {
   name?: string;
   canEdit?: boolean;
   isDefaultCalendar?: boolean;
+}
+
+export interface OutlookCategory {
+  id?: string;
+  displayName?: string;
+  color?: string;
 }
 
 export interface OutlookSubscription {

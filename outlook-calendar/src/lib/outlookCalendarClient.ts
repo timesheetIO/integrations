@@ -1,6 +1,7 @@
 import { ExternalEntity } from '@timesheet/integration-sdk';
 import {
   OutlookCalendar,
+  OutlookCategory,
   OutlookCollection,
   OutlookEvent,
   OutlookSubscription
@@ -82,6 +83,41 @@ export class OutlookCalendarClient {
     }
 
     return result;
+  }
+
+  /** The names of the categories the user defined in Outlook. Needs MailboxSettings.Read. */
+  async listMasterCategories(): Promise<string[]> {
+    const page = await this.request<OutlookCollection<OutlookCategory>>('GET', '/me/outlook/masterCategories');
+    return (page.value ?? []).map(category => category.displayName ?? '').filter(Boolean);
+  }
+
+  /**
+   * The categories found on the calendar's events in the window, read a few
+   * pages at most. Used when the master list cannot be read.
+   */
+  async listUsedCategories(calendarId: string, window: { start: string; end: string }, maxPages: number): Promise<string[]> {
+    const names = new Set<string>();
+    let url: string | undefined = this.buildUrl(`/me/calendars/${encodeURIComponent(calendarId)}/calendarView`, {
+      startDateTime: window.start,
+      endDateTime: window.end,
+      $select: 'categories',
+      $top: 100
+    });
+    for (let pages = 0; url && pages < maxPages; pages++) {
+      const page: OutlookCollection<OutlookEvent> = await this.request('GET', url);
+      for (const event of page.value ?? []) {
+        event.categories?.forEach(name => name && names.add(name));
+      }
+      url = page['@odata.nextLink'];
+    }
+    return [...names];
+  }
+
+  async getEventCategories(eventId: string): Promise<string[]> {
+    const event = await this.request<OutlookEvent>('GET', `/me/events/${encodeURIComponent(eventId)}`, {
+      $select: 'categories'
+    });
+    return event?.categories ?? [];
   }
 
   /** False for calendars Outlook only lets the user read (Birthdays, holidays, shared without edit rights). */
