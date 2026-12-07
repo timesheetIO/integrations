@@ -14,12 +14,24 @@ import {
 } from '@timesheet/integration-sdk';
 import {
   CalendarRoute,
+  CalendarTarget,
   buildCalendarRoutes,
+  defaultCalendarId,
   nextCategories,
   parseTarget,
   routeEvent,
   sameCategories
 } from './calendarTargets';
+import {
+  TagLinks,
+  buildTagLinks,
+  categoriesForTags,
+  hasTagLinks,
+  mergeTaskTags,
+  sameTags,
+  tagsForCategories
+} from './categoryTags';
+import { SubjectMatcher, composeSubject, subjectRest } from './subjectProjects';
 import { GraphRequestError, OutlookCalendarClient, TIMESHEET_ID_PROPERTY } from './outlookCalendarClient';
 import { formatInZone, isSupportedTimeZone, parseGraphDateTime, toGraphDateTime } from './time';
 import {
@@ -35,6 +47,9 @@ const SYSTEM = 'outlook-calendar';
 const PROVIDER = 'microsoft';
 const PROJECT_ENTITY = 'project';
 const TASK_ENTITY = 'task';
+const TAG_ENTITY = 'tag';
+// In subject mode a task mapping's target names the project its subject names.
+const SUBJECT_TARGET_PREFIX = 'project:';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // The change feed covers a fixed window: a year back (the import bound) and a
@@ -80,6 +95,7 @@ export interface SyncBatchCaches {
   projectById?: Map<string, ProjectDto>;
   /** True when the task mapping caches hold the complete list: a miss then means no mapping exists. */
   taskMappingsComplete?: boolean;
+  tagLinks?: TagLinks;
 }
 
 interface DeltaState {
@@ -99,7 +115,18 @@ interface InboundContext {
   client: OutlookCalendarClient;
   caches: SyncBatchCaches;
   routes: CalendarRoute[];
+  tagLinks: TagLinks;
+  /** Set in subject mode: the subject, not the calendar link, names the project. */
+  matcher?: SubjectMatcher;
   timeZone?: string;
+}
+
+/** The project an event belongs to, and the target its task mapping stores. */
+interface EventTarget {
+  projectId: string;
+  key: string;
+  /** Subject mode: the subject after the project title, the task description. */
+  rest?: string;
 }
 
 type Context = IntegrationContext<OutlookCalendarConfig>;
@@ -117,6 +144,15 @@ export function allowsOutbound(context: Context): boolean {
 export function allowsInbound(context: Context): boolean {
   const direction = context.config?.syncDirection ?? 'bidirectional';
   return direction !== 'timesheet-to-outlook' && direction !== 'timesheet-to-external';
+}
+
+/** Subject mode: an event's project is the one its subject starts with. */
+export function usesSubject(context: Context): boolean {
+  return context.config?.projectSource === 'event-subject';
+}
+
+export async function loadTagLinks(context: Context): Promise<TagLinks> {
+  return buildTagLinks(await context.mappings.list({ system: SYSTEM, entity: TAG_ENTITY }));
 }
 
 export function createClient(context: Context): OutlookCalendarClient {
@@ -147,7 +183,8 @@ export async function syncTaskToOutlook(
     return skipped('missing-task-id');
   }
 
-  const task = await loadTask(taskId, input, context, caches);
+  const tagLinks = caches?.tagLinks ?? await loadTagLinks(context);
+  const task = await loadTask(taskId, input, context, caches, hasTagLinks(tagLinks));
   if (!task) {
     return skipped('task-not-found');
   }
@@ -158,13 +195,18 @@ export async function syncTaskToOutlook(
   }
 
   // The whole list: a category change needs every link of the calendar.
+  const subjectMode = usesSubject(context);
   const projectMappings = caches?.projectMappings
     ?? await context.mappings.list({ system: SYSTEM, entity: PROJECT_ENTITY });
   const projectMapping = projectMappings.find(mapping => mapping.localId === projectId && mapping.externalId) ?? null;
-  if (!projectMapping?.externalId) {
+  // In subject mode every project syncs and links only pick the calendar: a
+  // project without one goes to the default calendar.
+  const link = projectMapping?.externalId ?? (subjectMode ? defaultCalendarId(projectMappings) : undefined);
+  if (!link) {
     return { ...skipped('missing-project-mapping'), details: { reason: 'missing-project-mapping', projectId } };
   }
-  const target = parseTarget(projectMapping.externalId);
+  const target: CalendarTarget = subjectMode ? { calendarId: parseTarget(link).calendarId } : parseTarget(link);
+  const linkKey = subjectMode ? subjectTarget(projectId) : link;
   const calendarId = target.calendarId;
 
   const client = createClient(context);
@@ -209,33 +251,46 @@ export async function syncTaskToOutlook(
   const timeZone = await userTimeZone(context);
   let payload: Record<string, unknown>;
   try {
-    payload = buildEventPayload(task, payloadOrigin, timeZone);
+    payload = buildEventPayload(task, payloadOrigin, timeZone, subjectMode, taskMapping?.externalLabel);
   } catch (err) {
     context.logger.warn('Failed to build event payload', { taskId: task.id, error: String(err) });
     return { ...skipped('invalid-task-data'), details: { reason: 'invalid-task-data', taskId: task.id } };
   }
 
+  const tags = taskTagIds(task, tagLinks);
   let event: OutlookEvent;
   let eventWasCreated = false;
-  let eventTarget = projectMapping.externalId;
+  let eventTarget = linkKey;
   let eventCalendar = calendarId;
   if (taskMapping?.externalId) {
     if (isAlreadySyncedLocalChange(taskMapping.metadata, getLastUpdateMillis(task))) {
       return { ...skipped('already-synced-task-change'), details: { reason: 'already-synced-task-change', taskId: task.id } };
     }
-    // The task moved to a project with another link in the same calendar: the
-    // categories follow, so the next inbound pass routes the event to it too.
     // An event cannot move to another calendar; it keeps its link there.
     eventCalendar = eventCalendarId;
     eventTarget = syncedTarget;
-    if (eventCalendarId === calendarId && syncedTarget !== projectMapping.externalId) {
-      const route = buildCalendarRoutes(projectMappings).find(candidate => candidate.calendarId === calendarId);
-      const current = await client.getEventCategories(taskMapping.externalId);
-      const categories = nextCategories(current, route, target);
-      if (!sameCategories(current, categories)) {
-        payload.categories = categories;
+    let current: string[] | undefined;
+    let categories: string[] | undefined;
+    if (subjectMode) {
+      // The subject now names the task's project, unless the event keeps its own.
+      const subject = typeof payload.subject === 'string' ? payload.subject : taskMapping.externalLabel;
+      if (subjectRest(subject, task.project?.title) !== undefined) {
+        eventTarget = linkKey;
       }
-      eventTarget = projectMapping.externalId;
+    } else if (eventCalendarId === calendarId && syncedTarget !== link) {
+      // The task moved to a project with another link in the same calendar: the
+      // categories follow, so the next inbound pass routes the event to it too.
+      const route = buildCalendarRoutes(projectMappings).find(candidate => candidate.calendarId === calendarId);
+      current = await client.getEventCategories(taskMapping.externalId);
+      categories = nextCategories(current, route, target);
+      eventTarget = link;
+    }
+    if (tags) {
+      current ??= await client.getEventCategories(taskMapping.externalId);
+      categories = categoriesForTags(tagLinks, categories ?? current, tags, projectCategory(subjectMode, eventTarget));
+    }
+    if (current && categories && !sameCategories(current, categories)) {
+      payload.categories = categories;
     }
     context.logger.info('Updating event', { taskId: task.id, eventId: taskMapping.externalId });
     event = await client.updateEvent(taskMapping.externalId, payload);
@@ -247,8 +302,12 @@ export async function syncTaskToOutlook(
       context.logger.info('Found existing event by timesheetId', { taskId: task.id, eventId: existing.id });
       event = existing;
     } else {
-      if (target.category) {
-        payload.categories = [target.category];
+      let categories = target.category ? [target.category] : [];
+      if (tags) {
+        categories = categoriesForTags(tagLinks, categories, tags, target.category);
+      }
+      if (categories.length > 0) {
+        payload.categories = categories;
       }
       context.logger.info('Creating event', { taskId: task.id, calendarId });
       event = await client.createEvent(calendarId, payload);
@@ -284,7 +343,30 @@ export async function syncTaskToOutlook(
   };
 }
 
-function buildEventPayload(task: TaskDto, origin?: string, timeZone?: string): Record<string, unknown> {
+/**
+ * The task's tag ids when the event's categories follow them: with tag links,
+ * and only when the task was read with its tags.
+ */
+function taskTagIds(task: TaskDto, links: TagLinks): string[] | undefined {
+  return hasTagLinks(links) && Array.isArray(task.tags) ? task.tags.map(tag => tag.id) : undefined;
+}
+
+/** The category of the event's project link, which tags never remove. */
+function projectCategory(subjectMode: boolean, target: string): string | undefined {
+  return subjectMode ? undefined : parseTarget(target).category;
+}
+
+function subjectTarget(projectId: string): string {
+  return `${SUBJECT_TARGET_PREFIX}${projectId}`;
+}
+
+function buildEventPayload(
+  task: TaskDto,
+  origin?: string,
+  timeZone?: string,
+  subjectMode = false,
+  storedSubject?: string
+): Record<string, unknown> {
   // Written in the user's zone so Outlook shows and edits the event in it, not in UTC.
   const start = toGraphDateTime(task.startDateTime, timeZone);
   const end = toGraphDateTime(task.endDateTime, timeZone);
@@ -300,11 +382,17 @@ function buildEventPayload(task: TaskDto, origin?: string, timeZone?: string): R
   const stamp = [{ id: TIMESHEET_ID_PROPERTY, value: task.id }];
   const description = typeof task.description === 'string' ? task.description.trim() : '';
 
-  // Outlook-originated events belong to the user: never rename them to the
-  // project title and never overwrite their body. The task description
-  // round-trips with the subject, mirroring the import.
+  // Outlook-originated events belong to the user: never overwrite their body.
+  // The task description round-trips with the subject, mirroring the import.
+  // In subject mode the subject names the project first; it is left alone
+  // while it already says that.
   if (origin === ORIGIN_OUTLOOK) {
-    if (description) {
+    if (subjectMode) {
+      const title = task.project?.title?.trim();
+      if (title && subjectRest(storedSubject, title) !== description) {
+        payload.subject = label(composeSubject(title, description));
+      }
+    } else if (description) {
       payload.subject = label(description);
     }
     payload.singleValueExtendedProperties = stamp;
@@ -316,8 +404,9 @@ function buildEventPayload(task: TaskDto, origin?: string, timeZone?: string): R
     return payload;
   }
 
+  // In subject mode the title alone: it has to name the project when read back.
   const projectSubject = task.project?.title
-    ? [task.project.title, task.project.employer].filter(Boolean).join(' - ')
+    ? (subjectMode ? task.project.title.trim() : [task.project.title, task.project.employer].filter(Boolean).join(' - '))
     : '';
   payload.subject = label(projectSubject || description || 'Timesheet task');
   payload.body = { contentType: 'text', content: task.description ?? '' };
@@ -330,11 +419,14 @@ async function loadTask(
   taskId: string,
   input: OutlookCalendarSyncInput,
   context: Context,
-  caches?: SyncBatchCaches
+  caches?: SyncBatchCaches,
+  withTags = false
 ): Promise<TaskDto | null> {
   // Sync changes carry the task inline with a flat projectId; enrich it with
-  // the project instead of a full getTask round-trip.
-  if (input?.item && typeof input.item === 'object' && input.item.id) {
+  // the project instead of a full getTask round-trip. The inline task has no
+  // tags, so `withTags` reads it in full, except a deleted one.
+  const inline = input?.item && typeof input.item === 'object' && input.item.id;
+  if (inline && !(withTags && input.event !== 'task.delete' && !input.item!.deleted)) {
     const raw = input.item as Record<string, unknown>;
     const projectId = raw.projectId as string | undefined;
     if (!raw.project && projectId) {
@@ -358,6 +450,57 @@ async function loadTask(
   } catch {
     return null;
   }
+}
+
+/**
+ * A tag change alone leaves the task itself unchanged, so the task change
+ * guard would skip it: the event's categories follow the task's tags here.
+ */
+export async function syncTaskCategories(
+  taskId: string,
+  context: Context,
+  caches: SyncBatchCaches
+): Promise<OutlookCalendarSyncResult> {
+  const tagLinks = caches.tagLinks ?? await loadTagLinks(context);
+  const taskMapping = caches.taskMappingByLocalId?.get(taskId)
+    ?? await context.mappings.get({ system: SYSTEM, entity: TASK_ENTITY, localId: taskId });
+  if (!allowsOutbound(context) || !hasTagLinks(tagLinks) || !taskMapping?.externalId) {
+    return skipped('no-linked-event');
+  }
+
+  let task: TaskDto | null;
+  try {
+    task = await context.data.getTask(taskId);
+  } catch {
+    task = null;
+  }
+  const tags = task && !task.deleted && !task.running ? taskTagIds(task, tagLinks) : undefined;
+  if (!task || !tags) {
+    return skipped('task-not-found');
+  }
+
+  const client = createClient(context);
+  const metadata = taskMapping.metadata ?? {};
+  const target = readMetadataString(metadata, 'target') || readMetadataString(metadata, 'calendarId') || '';
+  const current = await client.getEventCategories(taskMapping.externalId);
+  const categories = categoriesForTags(tagLinks, current, tags, projectCategory(usesSubject(context), target));
+  if (sameCategories(current, categories)) {
+    return skipped('categories-unchanged');
+  }
+
+  context.logger.info('Updating event categories', { taskId, eventId: taskMapping.externalId });
+  const event = await client.updateEvent(taskMapping.externalId, { categories });
+  const mapping: MappingRecord = {
+    localId: taskId,
+    externalId: taskMapping.externalId,
+    externalLabel: label(event.subject ?? taskMapping.externalLabel ?? taskId),
+    // The new event version, so the change notification it causes is not read back.
+    metadata: { ...metadata, changeKey: event.changeKey ?? '', updated: event.lastModifiedDateTime ?? '' },
+    syncStatus: 'SYNCED'
+  };
+  await context.mappings.upsert({ system: SYSTEM, entity: TASK_ENTITY, ...mapping });
+  putTaskMappingInCaches(caches, mapping);
+  return { system: SYSTEM, status: 'synced', syncedCount: 1, details: { taskId, externalTaskId: event.id } };
 }
 
 // ---- Outlook to Timesheet ----------------------------------------------------
@@ -419,9 +562,10 @@ async function loadInboundContext(
   context: Context,
   preloadedProjectMappings?: MappingRecord[]
 ): Promise<InboundContext> {
-  const [projectMappings, taskMappings] = await Promise.all([
+  const [projectMappings, taskMappings, tagLinks] = await Promise.all([
     preloadedProjectMappings ?? context.mappings.list({ system: SYSTEM, entity: PROJECT_ENTITY }),
-    context.mappings.list({ system: SYSTEM, entity: TASK_ENTITY })
+    context.mappings.list({ system: SYSTEM, entity: TASK_ENTITY }),
+    loadTagLinks(context)
   ]);
   // The complete task mapping list makes a cache miss authoritative, which
   // saves a lookup round-trip per event.
@@ -429,12 +573,43 @@ async function loadInboundContext(
   caches.taskMappingsComplete = true;
   // One feed per calendar, however many of its categories are linked.
   const routes = buildCalendarRoutes(projectMappings);
+  const active = routes.length > 0;
   return {
     client: createClient(context),
     caches,
     routes,
-    timeZone: routes.length > 0 ? await userTimeZone(context) : undefined
+    tagLinks,
+    matcher: active && usesSubject(context) ? new SubjectMatcher(await listActiveProjects(context)) : undefined,
+    timeZone: active ? await userTimeZone(context) : undefined
   };
+}
+
+/** The projects an event subject can name: every active one the user sees. */
+async function listActiveProjects(context: Context): Promise<ProjectDto[]> {
+  const list = await context.data.listProjects({ status: 'active', limit: -1 });
+  return (list?.items ?? []).filter(project => !project.deleted && !project.archived);
+}
+
+/**
+ * The project an event belongs to. In subject mode the one its subject starts
+ * with, preferring the project the event was synced to; otherwise its first
+ * linked category, else the whole calendar. None keeps a new event out.
+ */
+function targetOfEvent(
+  inbound: InboundContext,
+  route: CalendarRoute,
+  event: OutlookEvent,
+  syncedTarget?: string
+): EventTarget | undefined {
+  if (inbound.matcher) {
+    const synced = syncedTarget?.startsWith(SUBJECT_TARGET_PREFIX)
+      ? syncedTarget.slice(SUBJECT_TARGET_PREFIX.length)
+      : undefined;
+    const match = inbound.matcher.match(event.subject, synced);
+    return match ? { projectId: match.project.id, key: subjectTarget(match.project.id), rest: match.rest } : undefined;
+  }
+  const mapping = routeEvent(route, event);
+  return mapping?.externalId ? { projectId: mapping.localId, key: mapping.externalId } : undefined;
 }
 
 async function syncCalendar(
@@ -537,8 +712,13 @@ async function syncSingleEvent(
     return false;
   }
 
-  // The project the event's categories point at; none keeps it out of Timesheet.
-  const target = routeEvent(route, event);
+  // Older mappings carry no target: they were linked to the whole calendar.
+  const syncedTarget = taskMapping?.localId
+    ? readMetadataString(taskMapping.metadata ?? {}, 'target')
+      || readMetadataString(taskMapping.metadata ?? {}, 'calendarId')
+      || route.calendarId
+    : undefined;
+  const target = targetOfEvent(inbound, route, event, syncedTarget);
   if (!taskMapping?.localId) {
     return target ? await importEvent(context, inbound, route.calendarId, target, event) : false;
   }
@@ -561,19 +741,23 @@ async function syncSingleEvent(
   }
 
   // The task follows the event only when the event's link changed, such as a
-  // new category in Outlook. A project picked in Timesheet stays otherwise.
-  // Older mappings carry no target: they were linked to the whole calendar.
-  const syncedTarget = readMetadataString(taskMapping.metadata ?? {}, 'target')
-    || readMetadataString(taskMapping.metadata ?? {}, 'calendarId')
-    || route.calendarId;
-  const moveTo = target && target.externalId !== syncedTarget ? target : undefined;
+  // new category or another project in the subject. A project picked in
+  // Timesheet stays otherwise.
+  const moveTo = target && target.key !== syncedTarget ? target : undefined;
+
+  // Linked categories set the task's tags; its other tags stay.
+  const currentTags = (existing?.tags ?? []).map(tag => tag.id);
+  const tags = hasTagLinks(inbound.tagLinks)
+    ? mergeTaskTags(inbound.tagLinks, currentTags, event.categories ?? [])
+    : currentTags;
 
   const storedOrigin = readMappingOrigin(taskMapping);
   const updated = await context.data.updateTask(taskMapping.localId, {
-    ...(moveTo ? { projectId: moveTo.localId } : {}),
+    ...(moveTo ? { projectId: moveTo.projectId } : {}),
+    ...(sameTags(tags, currentTags) ? {} : { tagIds: tags }),
     startDateTime: range.startDateTime,
     endDateTime: range.endDateTime,
-    description: getTaskDescriptionFromEvent(event, storedOrigin),
+    description: getTaskDescriptionFromEvent(event, storedOrigin, inbound.matcher ? target : undefined),
     location: event.location?.displayName || undefined
   } as TaskUpdateInput);
 
@@ -586,7 +770,7 @@ async function syncSingleEvent(
       event,
       getLastUpdateMillis(updated as TaskDto | undefined) || Date.now(),
       storedOrigin,
-      moveTo?.externalId ?? syncedTarget
+      moveTo?.key ?? syncedTarget
     ),
     syncStatus: 'SYNCED'
   };
@@ -599,7 +783,7 @@ async function importEvent(
   context: Context,
   inbound: InboundContext,
   calendarId: string,
-  projectMapping: MappingRecord,
+  target: EventTarget,
   listed: OutlookEvent
 ): Promise<boolean> {
   // Feed items never carry the stamp, so read the event once before importing.
@@ -625,14 +809,16 @@ async function importEvent(
     return false;
   }
 
+  const tags = tagsForCategories(inbound.tagLinks, event.categories ?? listed.categories ?? []);
   let created: TaskDto;
   try {
     created = await context.data.createTask({
-      projectId: projectMapping.localId,
+      projectId: target.projectId,
       startDateTime: range.startDateTime,
       endDateTime: range.endDateTime,
-      description: getTaskDescriptionFromEvent(event, ORIGIN_OUTLOOK),
-      location: event.location?.displayName || undefined
+      description: getTaskDescriptionFromEvent(event, ORIGIN_OUTLOOK, inbound.matcher ? target : undefined),
+      location: event.location?.displayName || undefined,
+      ...(tags.length > 0 ? { tagIds: tags } : {})
     } as TaskCreateInput);
   } catch (err) {
     // Nothing was created: release the lock so a retry can import the event.
@@ -673,7 +859,7 @@ async function importEvent(
       stamped,
       getLastUpdateMillis(created) || Date.now(),
       ORIGIN_OUTLOOK,
-      projectMapping.externalId
+      target.key
     ),
     syncStatus: 'SYNCED'
   };
@@ -914,11 +1100,18 @@ function toTaskDateRange(event: OutlookEvent, timeZone?: string): { startDateTim
   return { startDateTime: formatInZone(start, timeZone), endDateTime: formatInZone(end, timeZone) };
 }
 
-function getTaskDescriptionFromEvent(event: OutlookEvent, origin?: string): string {
+/**
+ * `named` is set in subject mode, when the subject names a project: the
+ * description is the rest of the subject after the project title.
+ */
+function getTaskDescriptionFromEvent(event: OutlookEvent, origin?: string, named?: EventTarget): string {
   // Outlook-originated events keep the task description in the subject.
   // Timesheet-originated events carry the project title there and the task
   // description in the body; reading the subject back would overwrite it.
   if (origin === ORIGIN_OUTLOOK) {
+    if (named?.rest !== undefined) {
+      return named.rest;
+    }
     return event.subject?.trim() || bodyText(event);
   }
   return bodyText(event);

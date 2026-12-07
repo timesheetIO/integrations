@@ -1,9 +1,9 @@
 {
   "id": "outlook-calendar-sync",
   "name": "Outlook Calendar Sync",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Synchronize Timesheet tasks with Outlook Calendar",
-  "longDescription": "Bidirectional synchronization between Timesheet tasks and Microsoft Outlook calendar events, for Microsoft 365 work or school accounts and personal Outlook.com accounts. Each Timesheet project links to an Outlook calendar or to one category in a calendar, so a single calendar can hold several clients: an event comes in under the project of its category, and other events stay out unless the whole calendar is linked. Time entries appear as events titled with the project name, with the task description in the event body; events created in Outlook become time entries, with the event subject as the description. Changes, cancellations and deletions flow both ways: Microsoft Graph change notifications bring Outlook edits in, and a daily pass catches up anything that was missed. Events that ended more than 12 months ago are not imported. In many work or school organizations, a Microsoft 365 administrator has to approve Timesheet once before members can connect. Microsoft and Outlook are trademarks of the Microsoft group of companies.",
+  "longDescription": "Bidirectional synchronization between Timesheet tasks and Microsoft Outlook calendar events, for Microsoft 365 work or school accounts and personal Outlook.com accounts. Each Timesheet project links to an Outlook calendar or to one category in a calendar, so a single calendar can hold several clients: an event comes in under the project of its category, and other events stay out unless the whole calendar is linked. Or the event subject names the project: an event whose subject starts with a project name comes in under that project, and the rest of the subject becomes the description. Outlook categories can also be linked to Timesheet tags: the linked categories of an event become the tags of its time entry, and the tags of a time entry become categories of its event. Time entries appear as events titled with the project name, with the task description in the event body; events created in Outlook become time entries, with the event subject as the description. Changes, cancellations and deletions flow both ways: Microsoft Graph change notifications bring Outlook edits in, and a daily pass catches up anything that was missed. Events that ended more than 12 months ago are not imported. In many work or school organizations, a Microsoft 365 administrator has to approve Timesheet once before members can connect. Microsoft and Outlook are trademarks of the Microsoft group of companies.",
   "icon": "outlook-calendar",
   "category": "calendar",
   "tags": [
@@ -17,6 +17,7 @@
   "dataAccess": [
     "projects",
     "tasks",
+    "tags",
     "settings"
   ],
   "externalAuth": [
@@ -54,6 +55,17 @@
         ],
         "default": "bidirectional",
         "x-ui-widget": "radio"
+      },
+      "projectSource": {
+        "type": "string",
+        "title": "Project From",
+        "description": "calendar-or-category: an event goes to the project linked to its category or calendar. event-subject: an event goes to the project its subject starts with, events whose subject names no project stay out, and the calendar links only pick the calendars to sync.",
+        "enum": [
+          "calendar-or-category",
+          "event-subject"
+        ],
+        "default": "calendar-or-category",
+        "x-ui-widget": "radio"
       }
     },
     "required": [
@@ -79,6 +91,22 @@
         },
         "required": true,
         "minMappings": 1
+      },
+      {
+        "id": "tags",
+        "title": "Category Mapping",
+        "description": "Link Outlook categories to Timesheet tags: an event's linked categories become the tags of its time entry, and the tags of a time entry become categories of its event",
+        "localEntity": {
+          "type": "tag",
+          "label": "Timesheet Tag",
+          "fetchAction": "list-tags"
+        },
+        "externalEntity": {
+          "type": "category",
+          "label": "Outlook Category",
+          "fetchAction": "list-categories"
+        },
+        "required": false
       }
     ]
   },
@@ -92,8 +120,11 @@
       "events": [
         "task.create",
         "task.update",
-        "task.delete"
+        "task.delete",
+        "tasktag.create",
+        "tasktag.delete"
       ],
+      "allProjects": true,
       "configurable": true,
       "actionId": "handle-sync-batch"
     },
@@ -120,8 +151,11 @@
       "events": [
         "task.create",
         "task.update",
-        "task.delete"
+        "task.delete",
+        "tasktag.create",
+        "tasktag.delete"
       ],
+      "allProjects": true,
       "actionId": "handle-sync-batch"
     },
     {
@@ -187,6 +221,16 @@
     {
       "id": "list-external-projects",
       "handler": "listExternalProjects",
+      "internal": true
+    },
+    {
+      "id": "list-tags",
+      "handler": "listTags",
+      "internal": true
+    },
+    {
+      "id": "list-categories",
+      "handler": "listCategories",
       "internal": true
     }
   ],

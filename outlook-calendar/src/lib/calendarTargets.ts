@@ -47,6 +47,18 @@ export interface CalendarRoute {
   byCategory: Map<string, MappingRecord>;
 }
 
+/**
+ * Where a task of a project without a link goes in subject mode: the first
+ * calendar linked as a whole, otherwise the calendar of the first link.
+ */
+export function defaultCalendarId(projectMappings: MappingRecord[]): string | undefined {
+  const targets = projectMappings
+    .filter(mapping => mapping.externalId)
+    .map(mapping => parseTarget(mapping.externalId!))
+    .filter(target => target.calendarId);
+  return (targets.find(target => !target.category) ?? targets[0])?.calendarId;
+}
+
 /** One route per linked calendar; the first link of a target wins. */
 export function buildCalendarRoutes(projectMappings: MappingRecord[]): CalendarRoute[] {
   const routes = new Map<string, CalendarRoute>();
@@ -109,9 +121,7 @@ export function sameCategories(a: string[], b: string[]): boolean {
 
 /**
  * Everything a project can link to: each calendar, then each category inside
- * the calendars the user can edit. Categories come from the user's master
- * list (MailboxSettings.Read); a token without that permission falls back to
- * the categories found on events.
+ * the calendars the user can edit.
  */
 export async function listCalendarTargets(
   client: OutlookCalendarClient,
@@ -119,37 +129,13 @@ export async function listCalendarTargets(
 ): Promise<ExternalEntity[]> {
   const calendars = await client.listCalendars();
   const editable = calendars.filter(calendar => calendar.canEdit === true);
-
-  let categories: string[] = [];
-  let categorySource = 'none';
-  if (editable.length > 0) {
-    try {
-      categories = await client.listMasterCategories();
-      categorySource = 'master';
-    } catch (err) {
-      if (!(err instanceof GraphRequestError) || err.status >= 500) {
-        throw err;
-      }
-      const now = Date.now();
-      const window = {
-        start: new Date(now - USED_CATEGORIES_WINDOW_MS).toISOString(),
-        end: new Date(now + USED_CATEGORIES_WINDOW_MS).toISOString()
-      };
-      const found = new Map<string, string>();
-      for (const calendar of editable) {
-        for (const name of await client.listUsedCategories(calendar.id, window, USED_CATEGORIES_MAX_PAGES)) {
-          found.set(categoryKey(name), found.get(categoryKey(name)) ?? name);
-        }
-      }
-      categories = [...found.values()];
-      categorySource = 'events';
-    }
-  }
-  categories.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  const { names: categories, source } = editable.length > 0
+    ? await readCategories(client, editable)
+    : { names: [], source: 'none' };
   logger.info('Listed Outlook calendars and categories', {
     calendarCount: calendars.length,
     categoryCount: categories.length,
-    categorySource
+    categorySource: source
   });
 
   const targets: ExternalEntity[] = [];
@@ -169,4 +155,51 @@ export async function listCalendarTargets(
     }
   }
   return targets;
+}
+
+/** The categories a tag can link to, by name. */
+export async function listCategories(
+  client: OutlookCalendarClient,
+  logger: { info: (message: string, data?: Record<string, unknown>) => void }
+): Promise<ExternalEntity[]> {
+  const editable = (await client.listCalendars()).filter(calendar => calendar.canEdit === true);
+  const { names, source } = await readCategories(client, editable);
+  logger.info('Listed Outlook categories', { categoryCount: names.length, categorySource: source });
+  return names.map(name => ({ id: name, name }));
+}
+
+/**
+ * The user's categories, sorted by name. They come from the master list
+ * (MailboxSettings.Read); a token without that permission falls back to the
+ * categories found on the events of `calendars`.
+ */
+async function readCategories(
+  client: OutlookCalendarClient,
+  calendars: ExternalEntity[]
+): Promise<{ names: string[]; source: string }> {
+  let names: string[];
+  let source: string;
+  try {
+    names = await client.listMasterCategories();
+    source = 'master';
+  } catch (err) {
+    if (!(err instanceof GraphRequestError) || err.status >= 500) {
+      throw err;
+    }
+    const now = Date.now();
+    const window = {
+      start: new Date(now - USED_CATEGORIES_WINDOW_MS).toISOString(),
+      end: new Date(now + USED_CATEGORIES_WINDOW_MS).toISOString()
+    };
+    const found = new Map<string, string>();
+    for (const calendar of calendars) {
+      for (const name of await client.listUsedCategories(calendar.id, window, USED_CATEGORIES_MAX_PAGES)) {
+        found.set(categoryKey(name), found.get(categoryKey(name)) ?? name);
+      }
+    }
+    names = [...found.values()];
+    source = 'events';
+  }
+  names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  return { names, source };
 }

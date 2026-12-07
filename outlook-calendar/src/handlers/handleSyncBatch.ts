@@ -5,8 +5,12 @@ import {
   allowsInbound,
   buildMappingCaches,
   ensureSubscription,
-  syncTaskToOutlook
+  loadTagLinks,
+  syncTaskCategories,
+  syncTaskToOutlook,
+  usesSubject
 } from '../lib/taskSync';
+import { hasTagLinks } from '../lib/categoryTags';
 
 const SYSTEM = 'outlook-calendar';
 
@@ -20,11 +24,16 @@ export const handleSyncBatch = defineHandler<SyncModeInput, OutlookCalendarSyncR
     });
 
     // Load all mappings and mapped projects once for the whole batch.
-    const [projectMappings, taskMappings] = await Promise.all([
+    const [projectMappings, taskMappings, tagLinks] = await Promise.all([
       context.mappings.list({ system: SYSTEM, entity: 'project' }),
-      context.mappings.list({ system: SYSTEM, entity: 'task' })
+      context.mappings.list({ system: SYSTEM, entity: 'task' }),
+      loadTagLinks(context)
     ]);
     const caches = buildMappingCaches(projectMappings, taskMappings);
+    caches.tagLinks = tagLinks;
+    // The batch carries the changes of every project. Calendar links sync the
+    // tasks of their projects only; in subject mode every project syncs.
+    const subjectMode = usesSubject(context);
 
     // Project title and employer make up the subject of Timesheet-originated events.
     const projectById = new Map<string, ProjectDto>();
@@ -39,11 +48,26 @@ export const handleSyncBatch = defineHandler<SyncModeInput, OutlookCalendarSyncR
 
     let syncedCount = 0;
     const errors: Array<{ entityId: string; error: string }> = [];
+    const syncedTasks = new Set<string>();
+    const taggedTasks = new Set<string>();
 
     for (const change of input.changes) {
+      if (change.entityType === 'tasktag') {
+        const taskId = change.item?.taskId;
+        if (hasTagLinks(tagLinks) && typeof taskId === 'string' && taskId) {
+          taggedTasks.add(taskId);
+        }
+        continue;
+      }
       if (change.entityType !== 'task') {
         continue;
       }
+      const item = change.item as { projectId?: unknown; project?: { id?: unknown } } | undefined;
+      const projectId = item?.projectId ?? item?.project?.id;
+      if (!subjectMode && typeof projectId === 'string' && projectId && !caches.projectMappingByLocalId?.has(projectId)) {
+        continue;
+      }
+      syncedTasks.add(change.entityId);
 
       try {
         const result = await syncTaskToOutlook(
@@ -68,6 +92,23 @@ export const handleSyncBatch = defineHandler<SyncModeInput, OutlookCalendarSyncR
           error: String(err)
         });
         errors.push({ entityId: change.entityId, error: String(err) });
+      }
+    }
+
+    // A tag change of a task whose own change did not come along: only the
+    // event's categories follow.
+    for (const taskId of taggedTasks) {
+      if (syncedTasks.has(taskId)) {
+        continue;
+      }
+      try {
+        const result = await syncTaskCategories(taskId, context, caches);
+        if (result.status === 'synced') {
+          syncedCount++;
+        }
+      } catch (err) {
+        context.logger.error('Failed to sync tag change', { taskId, error: String(err) });
+        errors.push({ entityId: taskId, error: String(err) });
       }
     }
 

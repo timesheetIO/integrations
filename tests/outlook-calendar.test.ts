@@ -1,11 +1,14 @@
-import { IntegrationContext, MappingRecord, TaskDto } from '@timesheet/integration-sdk';
+import { IntegrationContext, MappingRecord, ProjectDto, TagDto, TaskDto } from '@timesheet/integration-sdk';
 import { handleSyncBatch } from '../outlook-calendar/src/handlers/handleSyncBatch';
 import { handleWebhook } from '../outlook-calendar/src/handlers/handleWebhook';
+import { listCategories } from '../outlook-calendar/src/handlers/listCategories';
 import { listExternalProjects } from '../outlook-calendar/src/handlers/listExternalProjects';
+import { listTags } from '../outlook-calendar/src/handlers/listTags';
 import { renewSubscriptions } from '../outlook-calendar/src/handlers/renewSubscriptions';
 import { runFullSync } from '../outlook-calendar/src/handlers/runFullSync';
 import { syncTaskToExternal } from '../outlook-calendar/src/handlers/syncTaskToExternal';
 import { TIMESHEET_ID_PROPERTY } from '../outlook-calendar/src/lib/outlookCalendarClient';
+import { SubjectMatcher } from '../outlook-calendar/src/lib/subjectProjects';
 import { formatInZone, parseGraphDateTime, toGraphDateTime } from '../outlook-calendar/src/lib/time';
 
 const WEBHOOK_URL = 'https://worker.timesheet.io/hooks/integration/endpoint-1';
@@ -128,6 +131,9 @@ function createContext(options: {
   config?: Record<string, unknown>;
   projectMappings?: MappingRecord[];
   taskMappings?: MappingRecord[];
+  tagMappings?: MappingRecord[];
+  projects?: ProjectDto[];
+  tags?: Array<Partial<TagDto>>;
   state?: Record<string, unknown>;
   tasks?: Record<string, TaskDto>;
   timezone?: string;
@@ -136,12 +142,16 @@ function createContext(options: {
   const projectMappings: MappingRecord[] = options.projectMappings
     ?? [{ localId: 'project-1', externalId: 'cal-1', syncStatus: 'SYNCED' }];
   const taskMappings: MappingRecord[] = [...(options.taskMappings ?? [])];
+  const tagMappings: MappingRecord[] = [...(options.tagMappings ?? [])];
+  const projects: ProjectDto[] = options.projects ?? [project];
   const tasks: Record<string, TaskDto> = { ...(options.tasks ?? {}) };
-  const listFor = (entity: string) => (entity === 'project' ? projectMappings : taskMappings);
+  const listFor = (entity: string) => (entity === 'project' ? projectMappings : entity === 'tag' ? tagMappings : taskMappings);
 
   const data = {
     getTask: jest.fn(async (id: string) => tasks[id] ?? task({ id })),
-    getProject: jest.fn(async () => project),
+    getProject: jest.fn(async (id: string) => projects.find(candidate => candidate.id === id) ?? project),
+    listProjects: jest.fn(async () => ({ items: projects, params: {} })),
+    listTags: jest.fn(async () => ({ items: options.tags ?? [], params: {} })),
     createTask: jest.fn(async (input: Record<string, unknown>) => ({ ...task({ id: 'task-new', lastUpdate: 5_000 }), ...input })),
     updateTask: jest.fn(async (id: string, input: Record<string, unknown>) => ({ ...task({ id, lastUpdate: 6_000 }), ...input })),
     deleteTask: jest.fn(async () => undefined),
@@ -890,5 +900,322 @@ describe('outlook-calendar category links', () => {
 
     expect(data.updateTask).toHaveBeenCalledTimes(1);
     expect(data.updateTask.mock.calls[0][1]).not.toHaveProperty('projectId');
+  });
+});
+
+describe('outlook-calendar event subjects', () => {
+  const taxFile = { ...project, id: 'project-2', title: 'Mister X / Tax administration' };
+  const clientFile = { ...project, id: 'project-3', title: 'Mister X' };
+  const otherFile = { ...project, id: 'project-4', title: 'Other Client' };
+  const subjectConfig = { projectSource: 'event-subject' };
+
+  it('matches the longest title without regard to case or spaces and strips the separator', () => {
+    const matcher = new SubjectMatcher([clientFile, taxFile]);
+
+    expect(matcher.match('mister x  /  tax administration – hearing prep')).toEqual({ project: taxFile, rest: 'hearing prep' });
+    expect(matcher.match('Mister X: call')).toEqual({ project: clientFile, rest: 'call' });
+    expect(matcher.match('Mister X / Tax administration')).toEqual({ project: taxFile, rest: '' });
+  });
+
+  it('only matches a title that ends at a word boundary', () => {
+    const matcher = new SubjectMatcher([clientFile]);
+
+    expect(matcher.match('Mister Xavier lunch')).toBeUndefined();
+    expect(matcher.match('Dentist')).toBeUndefined();
+  });
+
+  it('names no project when two share the title, unless one is the synced project', () => {
+    const twin = { ...clientFile, id: 'project-5' };
+    const matcher = new SubjectMatcher([clientFile, twin]);
+
+    expect(matcher.match('Mister X - call')).toBeUndefined();
+    expect(matcher.match('Mister X - call', 'project-5')).toEqual({ project: twin, rest: 'call' });
+  });
+
+  it('keeps the synced project while the subject still starts with its title', () => {
+    const matcher = new SubjectMatcher([clientFile, taxFile]);
+
+    expect(matcher.match('Mister X / Tax administration', 'project-3')).toEqual({ project: clientFile, rest: 'Tax administration' });
+  });
+
+  it('imports events into the project their subject names and leaves the others out', async () => {
+    const { context, data } = createContext({
+      config: subjectConfig,
+      projects: [project, clientFile, taxFile],
+      tagMappings: [{ localId: 'tag-court', externalId: 'Court hearing', syncStatus: 'SYNCED' }]
+    });
+    const listed = outlookEvent({ subject: 'mister x / tax administration - hearing prep', categories: ['Court hearing', 'Red'] });
+    const calls = mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [listed, outlookEvent({ id: 'event-2', subject: 'Dentist' })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      }),
+      'GET /me/events/event-1': () => listed,
+      'PATCH /me/events/event-1': () => listed
+    });
+
+    const result = await runFullSync(undefined, context);
+
+    expect(result.syncedCount).toBe(1);
+    expect(data.listProjects).toHaveBeenCalledWith({ status: 'active', limit: -1 });
+    expect(data.createTask).toHaveBeenCalledTimes(1);
+    expect(data.createTask).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'project-2',
+      description: 'hearing prep',
+      tagIds: ['tag-court']
+    }));
+    expect(calls.some(call => call.url.pathname.endsWith('/event-2'))).toBe(false);
+  });
+
+  it('moves the task when the subject names another project', async () => {
+    const { context, data, mappings } = createContext({
+      config: subjectConfig,
+      projects: [taxFile, otherFile],
+      tasks: { 'task-1': task({ lastUpdate: 1_000 }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', updated: '2026-06-30T00:00:00Z', calendarId: 'cal-1', target: 'project:project-2' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent({ subject: 'Other Client: call' })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      })
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.updateTask).toHaveBeenCalledWith('task-1', expect.objectContaining({ projectId: 'project-4', description: 'call' }));
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ target: 'project:project-4' })
+    }));
+  });
+
+  it('creates the event of a project without a link in the default calendar, titled with the project only', async () => {
+    const { context, mappings } = createContext({
+      config: subjectConfig,
+      tasks: { 'task-1': task({ project: { ...taxFile, employer: 'Acme' } }) }
+    });
+    const calls = mockGraph({
+      'GET /me/events': () => ({ value: [] }),
+      'POST /me/calendars/cal-1/events': () => outlookEvent({ id: 'event-9', subject: 'Mister X / Tax administration' })
+    });
+
+    const result = await syncTaskToExternal({ taskId: 'task-1' }, context);
+
+    expect(result.status).toBe('synced');
+    expect(calls[1].body!.subject).toBe('Mister X / Tax administration');
+    expect(calls[1].body!.body).toEqual({ contentType: 'text', content: 'Design review' });
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ calendarId: 'cal-1', target: 'project:project-2' })
+    }));
+  });
+
+  it('writes the project and the description into the subject of an Outlook event, and leaves it while it says that', async () => {
+    const mapping = (): MappingRecord => ({
+      localId: 'task-1',
+      externalId: 'event-1',
+      externalLabel: 'mister x / tax administration: Hearing prep',
+      metadata: { origin: 'outlook', calendarId: 'cal-1', target: 'project:project-2' },
+      syncStatus: 'SYNCED'
+    });
+
+    const unchanged = createContext({
+      config: subjectConfig,
+      tasks: { 'task-1': task({ project: taxFile, description: 'Hearing prep' }) },
+      taskMappings: [mapping()]
+    });
+    let calls = mockGraph({ 'PATCH /me/events/event-1': () => outlookEvent() });
+    await syncTaskToExternal({ taskId: 'task-1' }, unchanged.context);
+    expect(calls[0].body!.subject).toBeUndefined();
+
+    const edited = createContext({
+      config: subjectConfig,
+      tasks: { 'task-1': task({ project: taxFile, description: 'Appeal draft' }) },
+      taskMappings: [mapping()]
+    });
+    calls = mockGraph({ 'PATCH /me/events/event-1': () => outlookEvent() });
+    await syncTaskToExternal({ taskId: 'task-1' }, edited.context);
+    expect(calls[0].body!.subject).toBe('Mister X / Tax administration - Appeal draft');
+    expect(calls[0].body!.body).toBeUndefined();
+  });
+
+  it('syncs task changes of every project in subject mode and only linked ones otherwise', async () => {
+    const change = {
+      version: 2,
+      entityType: 'task',
+      entityId: 'task-1',
+      op: 'UPSERT' as const,
+      eventTime: 0,
+      item: { id: 'task-1', projectId: 'project-2', startDateTime: '2026-07-01T10:00:00+02:00', endDateTime: '2026-07-01T11:00:00+02:00', lastUpdate: 2_000 }
+    };
+    const batch = { triggerId: 'task-changed', mode: 'sync' as const, sinceVersion: 1, headVersion: 2, hasMore: false, changes: [change] };
+    const state = { [SUBSCRIPTION_KEY]: currentSubscription() };
+
+    const linked = createContext({ projects: [project, taxFile], state });
+    let calls = mockGraph({});
+    expect((await handleSyncBatch(batch, linked.context)).syncedCount).toBe(0);
+    expect(calls).toHaveLength(0);
+
+    const subject = createContext({ config: subjectConfig, projects: [project, taxFile], state });
+    calls = mockGraph({
+      'GET /me/events': () => ({ value: [] }),
+      'POST /me/calendars/cal-1/events': () => outlookEvent({ id: 'event-9' })
+    });
+    expect((await handleSyncBatch(batch, subject.context)).syncedCount).toBe(1);
+    expect(calls[1].body!.subject).toBe('Mister X / Tax administration');
+  });
+});
+
+describe('outlook-calendar category tags', () => {
+  const tagMappings: MappingRecord[] = [
+    { localId: 'tag-court', externalId: 'Court hearing', syncStatus: 'SYNCED' },
+    { localId: 'tag-online', externalId: 'Online meeting', syncStatus: 'SYNCED' }
+  ];
+  const tag = (id: string) => ({ id, name: id }) as TagDto;
+
+  it('lists the categories by name and the tags in use', async () => {
+    const { context } = createContext({
+      tags: [
+        { id: 'tag-online', name: 'online', archived: false, deleted: false },
+        { id: 'tag-old', name: 'Old', archived: true, deleted: false },
+        { id: 'tag-court', name: 'Court', archived: false, deleted: false }
+      ]
+    });
+    mockGraph({
+      'GET /me/calendars': () => ({ value: [{ id: 'cal-1', name: 'Calendar', canEdit: true }] }),
+      'GET /me/outlook/masterCategories': () => ({ value: [{ displayName: 'Online meeting' }, { displayName: 'court hearing' }] })
+    });
+
+    expect(await listCategories(undefined, context)).toEqual([
+      { id: 'court hearing', name: 'court hearing' },
+      { id: 'Online meeting', name: 'Online meeting' }
+    ]);
+    expect(await listTags(undefined, context)).toEqual([
+      { id: 'tag-court', name: 'Court' },
+      { id: 'tag-online', name: 'online' }
+    ]);
+  });
+
+  it('gives the event the categories of the task tags and keeps the user\'s own', async () => {
+    const { context } = createContext({
+      tagMappings,
+      tasks: { 'task-1': task({ tags: [tag('tag-court'), tag('tag-unlinked')] }) },
+      taskMappings: [{ localId: 'task-1', externalId: 'event-1', metadata: { origin: 'outlook', calendarId: 'cal-1', target: 'cal-1' }, syncStatus: 'SYNCED' }]
+    });
+    const calls = mockGraph({
+      'GET /me/events/event-1': () => ({ categories: ['Private', 'Online meeting'] }),
+      'PATCH /me/events/event-1': () => outlookEvent()
+    });
+
+    await syncTaskToExternal({ taskId: 'task-1' }, context);
+
+    expect(calls[1].body!.categories).toEqual(['Private', 'Court hearing']);
+  });
+
+  it('reads the task with its tags when a sync change carries none', async () => {
+    const { context, data } = createContext({
+      tagMappings,
+      tasks: { 'task-1': task({ tags: [tag('tag-online')] }) },
+      state: { [SUBSCRIPTION_KEY]: currentSubscription() }
+    });
+    const calls = mockGraph({
+      'GET /me/events': () => ({ value: [] }),
+      'POST /me/calendars/cal-1/events': () => outlookEvent({ id: 'event-9' })
+    });
+
+    await handleSyncBatch({
+      triggerId: 'task-changed',
+      mode: 'sync',
+      sinceVersion: 1,
+      headVersion: 2,
+      hasMore: false,
+      changes: [{ version: 2, entityType: 'task', entityId: 'task-1', op: 'UPSERT', eventTime: 0, item: { id: 'task-1', projectId: 'project-1', lastUpdate: 2_000 } }]
+    }, context);
+
+    expect(data.getTask).toHaveBeenCalledWith('task-1');
+    expect(calls[1].body!.categories).toEqual(['Online meeting']);
+  });
+
+  it('sets the tags of the event categories on the task and keeps tags no category links to', async () => {
+    const { context, data } = createContext({
+      tagMappings,
+      tasks: { 'task-1': task({ lastUpdate: 1_000, tags: [tag('tag-own'), tag('tag-online')] }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', updated: '2026-06-30T00:00:00Z', calendarId: 'cal-1' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent({ categories: ['court hearing'] })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      })
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.updateTask).toHaveBeenCalledWith('task-1', expect.objectContaining({ tagIds: ['tag-own', 'tag-court'] }));
+  });
+
+  it('leaves the tags alone while the linked categories match them', async () => {
+    const { context, data } = createContext({
+      tagMappings,
+      tasks: { 'task-1': task({ lastUpdate: 1_000, tags: [tag('tag-court')] }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', updated: '2026-06-30T00:00:00Z', calendarId: 'cal-1' },
+        syncStatus: 'SYNCED'
+      }]
+    });
+    mockGraph({
+      'GET /me/calendars/cal-1/calendarView/delta': () => ({
+        value: [outlookEvent({ categories: ['Court hearing', 'Private'] })],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/d'
+      })
+    });
+
+    await runFullSync(undefined, context);
+
+    expect(data.updateTask.mock.calls[0][1]).not.toHaveProperty('tagIds');
+  });
+
+  it('updates only the categories after a tag change alone', async () => {
+    const { context, mappings } = createContext({
+      tagMappings,
+      tasks: { 'task-1': task({ tags: [tag('tag-court')] }) },
+      taskMappings: [{
+        localId: 'task-1',
+        externalId: 'event-1',
+        metadata: { origin: 'outlook', calendarId: 'cal-1', target: 'cal-1', updated: '2026-06-30T00:00:00Z' },
+        syncStatus: 'SYNCED'
+      }],
+      state: { [SUBSCRIPTION_KEY]: currentSubscription() }
+    });
+    const calls = mockGraph({
+      'GET /me/events/event-1': () => ({ categories: ['Private'] }),
+      'PATCH /me/events/event-1': () => outlookEvent({ categories: ['Private', 'Court hearing'], lastModifiedDateTime: '2026-07-02T00:00:00Z' })
+    });
+
+    const result = await handleSyncBatch({
+      triggerId: 'task-changed',
+      mode: 'sync',
+      sinceVersion: 1,
+      headVersion: 2,
+      hasMore: false,
+      changes: [{ version: 2, entityType: 'tasktag', entityId: 'tt-1', op: 'UPSERT', eventTime: 0, item: { id: 'tt-1', taskId: 'task-1', tagId: 'tag-court' } }]
+    }, context);
+
+    expect(result.syncedCount).toBe(1);
+    expect(calls[1].body).toEqual({ categories: ['Private', 'Court hearing'] });
+    expect(mappings.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ origin: 'outlook', target: 'cal-1', updated: '2026-07-02T00:00:00Z' })
+    }));
   });
 });

@@ -2,6 +2,8 @@ import { TaskDto } from '@timesheet/integration-sdk';
 
 export interface OutlookCalendarConfig {
   syncDirection?: 'bidirectional' | 'timesheet-to-outlook' | 'outlook-to-timesheet' | 'timesheet-to-external' | 'external-to-timesheet';
+  /** Where an event's project comes from: its calendar link (the default) or its subject. */
+  projectSource?: 'calendar-or-category' | 'event-subject';
 }
 
 export interface OutlookDateTimeTimeZone {
