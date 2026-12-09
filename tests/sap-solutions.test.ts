@@ -472,6 +472,26 @@ describe('sap-solutions plugin: monthly run, history and lists', () => {
     });
     expect(harness.calls.listTags?.[0]).toEqual({ limit: -1 });
   });
+
+  it('names the team of each tag when the tags come from more than one team', async () => {
+    const team = (id: string, name: string) => ({ id, name, user: 'user-admin', deleted: false, lastUpdate: 0, created: 0 });
+    const acme = team('team-acme', 'ACME Inc.');
+    const code = team('team-code', 'Code Masters');
+    const harness = createHarness({
+      tags: [
+        tag('tag-dev-code', 'Development', { team: code }),
+        tag('tag-dev-acme', 'Development', { team: acme }),
+        tag('tag-mtg', 'Meeting', { team: acme })
+      ]
+    });
+    expect(await listTags(undefined, harness.context)).toEqual({
+      items: [
+        { id: 'tag-dev-acme', name: 'Development · ACME Inc.' },
+        { id: 'tag-dev-code', name: 'Development · Code Masters' },
+        { id: 'tag-mtg', name: 'Meeting · ACME Inc.' }
+      ]
+    });
+  });
 });
 
 describe('sap-solutions plugin: time helpers', () => {

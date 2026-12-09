@@ -1100,6 +1100,25 @@ describe('outlook-calendar category tags', () => {
     ]);
   });
 
+  it('names the team of each tag when the tags come from more than one team', async () => {
+    const team = (id: string, name: string) => ({ id, name, user: 'user-1', deleted: false, lastUpdate: 0, created: 0 });
+    const acme = team('team-acme', 'ACME Inc.');
+    const code = team('team-code', 'Code Masters');
+    const { context } = createContext({
+      tags: [
+        { id: 'tag-doc-code', name: 'Documentation', archived: false, deleted: false, team: code },
+        { id: 'tag-doc-acme', name: 'Documentation', archived: false, deleted: false, team: acme },
+        { id: 'tag-cook', name: 'Cooking', archived: false, deleted: false, team: acme }
+      ] as TagDto[]
+    });
+
+    expect(await listTags(undefined, context)).toEqual([
+      { id: 'tag-cook', name: 'Cooking · ACME Inc.' },
+      { id: 'tag-doc-acme', name: 'Documentation · ACME Inc.' },
+      { id: 'tag-doc-code', name: 'Documentation · Code Masters' }
+    ]);
+  });
+
   it('gives the event the categories of the task tags and keeps the user\'s own', async () => {
     const { context } = createContext({
       tagMappings,

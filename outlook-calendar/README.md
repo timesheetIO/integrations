@@ -23,7 +23,7 @@ OAuth 2.0 against the Microsoft identity platform `common` endpoints (any tenant
 
 - **Calendar mapping**: Timesheet project to a whole Outlook calendar (external id = calendar id) or to one category in a calendar (external id = `<calendar id>|<category name>`). The list shows every calendar, then `Calendar › Category` for each category of the calendars the user can edit. Categories come from `/me/outlook/masterCategories`; when Graph refuses that (a token without `MailboxSettings.Read`), from the events of the last and next 180 days (5 pages per calendar). Each target can be linked to one project only (unique external id per installation), and a project should have one link.
 - Category names match without regard to case. Events store only the name, so renaming a category in Outlook breaks its link until it is picked again.
-- **Category mapping** (since 1.3.0, optional): Timesheet tag to an Outlook category (external id = the category name). The lists come from `list-tags` (active tags) and `list-categories` (the master list, or categories found on events, as above). Several categories can link to one tag; the first one is the category the tag gets in Outlook.
+- **Category mapping** (since 1.3.0, optional): Timesheet tag to an Outlook category (external id = the category name). The lists come from `list-tags` (active tags; when they come from more than one team, each name carries its team's, as in `Documentation · ACME Inc.`) and `list-categories` (the master list, or categories found on events, as above). Several categories can link to one tag; the first one is the category the tag gets in Outlook.
 
 ## How it syncs
 

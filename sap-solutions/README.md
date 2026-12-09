@@ -55,7 +55,7 @@ Data access: `tasks`, `tags`, `absences`, `colleagues`.
 | --- | --- | --- |
 | `build-export` | user action on the page, input `from`/`to` | Writes the file(s) for the period and records the run. |
 | `build-monthly` | schedule `0 6 1 * *` Europe/Berlin | Same for the previous calendar month. |
-| `list-tags`, `list-absence-types` | mapping editor | Left-hand lists of the tag and absence mappings. |
+| `list-tags`, `list-absence-types` | mapping editor | Left-hand lists of the tag and absence mappings. Tags from more than one team carry their team's name (`Development · ACME Inc.`). |
 | `list-history` | history table | Last 12 runs (metadata only; download links expire). |
 
 ## Time handling
