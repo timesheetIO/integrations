@@ -1,6 +1,6 @@
 {
   "name": "@timesheet/plugin-sap-solutions",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Timesheet for SAP® solutions: worked time and absences as import files for SAP SuccessFactors® solutions and the Cross-Application Time Sheet (CATS) in SAP S/4HANA® software",
   "homepage": "https://docs.timesheet.io/integrations/sap-solutions/",
   "repository": {

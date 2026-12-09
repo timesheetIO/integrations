@@ -1,7 +1,7 @@
 {
   "id": "sap-solutions",
   "name": "Timesheet for SAP® solutions",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Worked time and absences as import files for SAP SuccessFactors® solutions and the Cross-Application Time Sheet (CATS) in SAP S/4HANA® software",
   "longDescription": "Creates import files from Timesheet for two SAP® solutions. For SAP SuccessFactors® Employee Central: the standard CSV imports External Time Data (worked time) and Employee Time (approved absences), uploaded in Admin Center under Import and Export Data. For the Cross-Application Time Sheet (CATS) in SAP S/4HANA® software or SAP ERP: one CSV per period with personnel number, date, hours, WBS element or cost center and activity type, which your SAP team loads with their load program. Works on an organization or, for consultants booking into a client's CATS, on a personal profile. Timesheet is not affiliated with or certified by SAP. SAP, SAP S/4HANA and SAP SuccessFactors are trademarks or registered trademarks of SAP SE or its affiliates in Germany and in other countries.",
   "icon": "sap-solutions",
